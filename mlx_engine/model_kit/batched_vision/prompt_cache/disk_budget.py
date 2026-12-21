@@ -120,7 +120,8 @@ def _estimate_layer_cache_bytes(cache: Any, max_kv_size: int) -> int:
 
 
 def _scaled_kv_bytes(cache: Any, target_token_count: int) -> int:
-    state = record_cache_state(cache)
+    # Quantized keys and values are each a tuple of packed data and metadata.
+    state = [array for _, array in tree_flatten(record_cache_state(cache))]
     observed_token_count = int(state[0].shape[2])
     if observed_token_count <= 0:
         return 0

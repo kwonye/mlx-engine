@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import mlx_engine.generate as generate_module
+from mlx_engine.model_kit.batched_vision.kv_quantization import VlmKVQuantization
 
 
 class _MergeableCache:
@@ -151,7 +152,26 @@ def test_special_text_modes_stay_sequential(
     assert model_kit.started
 
 
-def test_vision_model_continues_to_use_mlx_vlm_kit(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "options,expected,concurrency",
+    [
+        ({}, None, 4),
+        ({"kv_bits": 4}, VlmKVQuantization(4, 64, 0), 1),
+        (
+            {
+                "kv_bits": 8,
+                "kv_group_size": 32,
+                "quantized_kv_start": 5000,
+                "max_seq_nums": 1,
+            },
+            VlmKVQuantization(8, 32, 5000),
+            1,
+        ),
+    ],
+)
+def test_vision_model_continues_to_use_mlx_vlm_kit(
+    monkeypatch, tmp_path, options, expected, concurrency
+):
     model_path = _write_text_config(tmp_path)
     (model_path / "config.json").write_text(
         json.dumps(
@@ -176,7 +196,23 @@ def test_vision_model_continues_to_use_mlx_vlm_kit(monkeypatch, tmp_path):
     )
     _disable_eos_sanitization(monkeypatch)
 
-    model_kit = generate_module.load_model(model_path)
+    model_kit = generate_module.load_model(model_path, **options)
 
     assert isinstance(model_kit, fake_kit_class)
     assert model_kit.started
+    assert model_kit.options["kv_quantization"] == expected
+    assert model_kit.options["max_seq_nums"] == concurrency
+
+
+@pytest.mark.parametrize(
+    "options,error",
+    [
+        ({"kv_bits": 5}, "Invalid kv_bits"),
+        ({"kv_bits": 8, "kv_group_size": 16}, "Invalid kv_group_size"),
+        ({"quantized_kv_start": 5000}, "requires kv_bits"),
+    ],
+)
+def test_vision_model_validates_kv_settings_before_loading(tmp_path, options, error):
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3_5","vision_config":{}}')
+    with pytest.raises(ValueError, match=error):
+        generate_module.load_model(tmp_path, **options)

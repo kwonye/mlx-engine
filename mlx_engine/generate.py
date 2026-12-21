@@ -8,6 +8,7 @@ from mlx_engine.model_kit.batched_model_kit import (
 from mlx_engine.model_kit.batched_vision import (
     BatchedVisionModelKit,
 )
+from mlx_engine.model_kit.batched_vision.kv_quantization import VlmKVQuantization
 from mlx_engine.model_kit.batched_model_kit_types import RequestCancelled
 from typing import Iterator, List, Optional, TypeAlias
 import json
@@ -221,9 +222,12 @@ def load_model(
         seed (Optional[int]): Random seed for reproducible generation. If provided, sets the
             random seed for all subsequent generation operations with this model.
         trust_remote_code (bool): Whether to allow loading of remote code during model initialization.
-        kv_bits (Optional[int]): Number of bits for KV cache quantization.
+        kv_bits (Optional[int]): Number of bits for KV cache quantization. Enabling
+            this limits generation to one request at a time. Vision models quantize eligible
+            full-attention layers and keep sliding-window and recurrent state intact.
         kv_group_size (Optional[int]): Group size for KV cache quantization.
-        quantized_kv_start (Optional[int]): Step to begin KV cache quantization when enabled.
+        quantized_kv_start (Optional[int]): Begin quantization at the first prefill or
+            decode step that reaches this many cached tokens. Defaults to 0.
         prefill_step_size (Optional[int]): Number of tokens to process per prefill chunk.
             Defaults to PROMPT_PROCESSING_CHUNK_SIZE when None.
         auto_fit_context (bool): Whether batched models should fit context length to available memory.
@@ -265,9 +269,17 @@ def load_model(
             seed=seed,
         )
     elif "vision_config" in config_json:
-        if any([kv_bits, kv_group_size, quantized_kv_start]):
-            raise ValueError(
-                "The mlx-vlm batched vision path does not support KV cache quantization yet"
+        kv_bits, kv_group_size, quantized_kv_start = get_kv_cache_quantization_params(
+            kv_bits, kv_group_size, quantized_kv_start
+        )
+        kv_quantization = None
+        if kv_bits is not None:
+            # Rows can cross the quantization threshold at different times.
+            # Keep the VLM processor and scheduler, but never merge mixed caches.
+            warn_if_parallel("concurrency is not supported with KV Cache Quantization")
+            max_seq_nums = 1
+            kv_quantization = VlmKVQuantization(
+                kv_bits, kv_group_size, quantized_kv_start
             )
         model_kit = BatchedVisionModelKit(
             model_path,
@@ -278,6 +290,7 @@ def load_model(
             seed=seed,
             auto_fit_context=auto_fit_context,
             enable_disk_cache=enable_disk_cache,
+            kv_quantization=kv_quantization,
         )
     else:
         kv_bits, kv_group_size, quantized_kv_start = get_kv_cache_quantization_params(

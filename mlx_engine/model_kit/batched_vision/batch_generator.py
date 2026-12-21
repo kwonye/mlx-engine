@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_engine.model_kit.batched_vision.kv_quantization import VlmKVQuantization
 from mlx_engine.model_kit.batched_vision.prompt_cache.chunks import (
     extend_prefix_cache_chunks,
 )
@@ -409,7 +410,7 @@ class GenerationBatch:
     def uids(self) -> list[int]:
         return [row.uid for row in self._rows]
 
-    def _step(self):
+    def _step(self, kv_quantization: VlmKVQuantization | None = None):
         # Decode-ahead: emit the token sampled last step while scheduling the next.
         self._current_tokens = self._next_tokens
         self._current_token_logprobs = self._next_token_logprobs
@@ -428,6 +429,8 @@ class GenerationBatch:
         fwd_kwargs = _with_logits_to_keep(fwd_kwargs)
 
         output = self.model(inputs[:, None], cache=self.prompt_cache, **fwd_kwargs)
+        if kv_quantization is not None:
+            kv_quantization.apply(self.prompt_cache)
         logits = output.logits if hasattr(output, "logits") else output
         logits = logits[:, -1, :]
 
@@ -651,11 +654,13 @@ class GenerationBatch:
         except Exception:
             logger.debug("Skipping decode prompt-cache snapshot.", exc_info=True)
 
-    def next(self) -> list[Response]:
+    def next(self, kv_quantization: VlmKVQuantization | None = None) -> list[Response]:
         if not self._rows:
             return []
 
-        tokens, token_logprob_list, top_idx_list, top_logprob_list = self._step()
+        tokens, token_logprob_list, top_idx_list, top_logprob_list = self._step(
+            kv_quantization
+        )
 
         keep = []
         responses = []
@@ -745,9 +750,11 @@ class _PromptPrefill:
         cache: Optional[list[Any]] = None,
         all_tokens: Optional[list[int]] = None,
         rope_deltas: Any | None = None,
+        kv_quantization: VlmKVQuantization | None = None,
     ):
         self.model = model
         self.uid = uid
+        self._kv_quantization = kv_quantization
         self.max_tokens = max_tokens
         self.top_logprobs = top_logprobs
         self.sampler = sampler
@@ -775,6 +782,8 @@ class _PromptPrefill:
             self.prompt_cache = make_prompt_cache(model)
         else:
             self.prompt_cache = cache
+        if self._kv_quantization is not None:
+            self._kv_quantization.apply(self.prompt_cache)
 
     def progress_responses(self) -> list[Response]:
         total = len(self._all_tokens) + len(self._prompt_token_ids)
@@ -803,6 +812,8 @@ class _PromptPrefill:
             )
         finally:
             _clear_qwen3_5_text_rope_state(self.model, prompt_kwargs)
+        if self._kv_quantization is not None:
+            self._kv_quantization.apply(self.prompt_cache)
         mx.eval([c.state for c in self.prompt_cache])
         self._inputs_embeds = self._inputs_embeds[:, n:]
         self._input_ids = self._input_ids[:, n:]
@@ -983,6 +994,8 @@ class _PromptPrefill:
             )
         finally:
             _clear_qwen3_5_text_rope_state(self.model, prompt_kwargs)
+        if self._kv_quantization is not None:
+            self._kv_quantization.apply(self.prompt_cache)
         self._processed_prefix_len = len(self._all_tokens) + len(self._prompt_token_ids)
         self._emit_cache_save_snapshots()
         prompt_responses = self.progress_responses()
@@ -1094,6 +1107,7 @@ class BatchGenerator:
         completion_batch_size: int = DEFAULT_COMPLETION_BATCH_SIZE,
         prefill_step_size: Optional[int] = DEFAULT_PREFILL_STEP_SIZE,
         top_logprobs_k: int = 0,
+        kv_quantization: VlmKVQuantization | None = None,
     ):
         self.model = model
         self.max_tokens = max_tokens
@@ -1102,6 +1116,7 @@ class BatchGenerator:
         self.uid_count = 0
         self.prefill_step_size = prefill_step_size
         self.completion_batch_size = completion_batch_size
+        self._kv_quantization = kv_quantization
 
         self._prompt_batch: Optional[_PromptPrefill] = None
         self._unprocessed_sequences: list[_PendingSequence] = []
@@ -1199,7 +1214,7 @@ class BatchGenerator:
         prompt_responses = []
 
         if len(self._generation_batch) > 0:
-            generation_responses = self._generation_batch.next()
+            generation_responses = self._generation_batch.next(self._kv_quantization)
             self._steps_counter += 1
             if self._steps_counter % 512 == 0:
                 mx.clear_cache()
@@ -1240,6 +1255,7 @@ class BatchGenerator:
                 prefill_plan=sequence.prefill_plan,
                 prefill_step_size=self.prefill_step_size,
                 cache=sequence.cache,
+                kv_quantization=self._kv_quantization,
                 all_tokens=sequence.all_tokens,
                 rope_deltas=sequence.rope_deltas,
             )
