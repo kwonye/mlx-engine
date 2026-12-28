@@ -99,6 +99,18 @@ def test_final_budget_scales_cache_kinds(monkeypatch, tmp_path, caplog):
     assert budget == 2 * 2 * 3 * 4
 
 
+def test_final_budget_counts_quantized_weights_scales_and_biases(monkeypatch, tmp_path):
+    _set_free_disk(monkeypatch, 200 * _GIB)
+    cache = KVCache()
+    keys = mx.ones((1, 1, 64, 64))
+    cache.update_and_fetch(keys, keys)
+    packed = cache.to_quantized(group_size=32, bits=4)
+
+    budget = disk_budget.final_cache_store_budget_bytes(tmp_path, [packed], 128)
+
+    assert budget == 2 * sum(part.nbytes for state in packed.state for part in state)
+
+
 def test_final_budget_respects_free_disk_guard(monkeypatch, tmp_path):
     """Final budget still disables low-disk stores and caps at free disk / 4."""
     prompt_cache = [_kv_cache(4)]

@@ -26,6 +26,7 @@ from mlx_engine.model_kit.batched_vision.context_fit import (
     ContextFitResult,
     fit_batched_vlm_context_result,
 )
+from mlx_engine.model_kit.batched_vision.kv_quantization import VlmKVQuantization
 from mlx_engine.model_kit.batched_vision.prompt_cache.coordinator import (
     VlmPromptCacheCoordinator,
 )
@@ -122,6 +123,7 @@ class BatchedVisionModelKit:
     tokenizer = None
     detokenizer = None
     model_type: str | None = None
+    _kv_quantization: VlmKVQuantization | None = None
 
     def __init__(
         self,
@@ -133,6 +135,7 @@ class BatchedVisionModelKit:
         seed: int | None = None,
         auto_fit_context: bool = True,
         enable_disk_cache: bool = True,
+        kv_quantization: VlmKVQuantization | None = None,
     ):
         # External requests and internal generation events share one queue so
         # restore completions wake the generation thread without polling.
@@ -152,6 +155,7 @@ class BatchedVisionModelKit:
             max_seq_nums = 1
             logger.info(f"Setting concurrent request limit to {max_seq_nums}")
         self._max_seq_nums = max_seq_nums
+        self._kv_quantization = kv_quantization
         self._trust_remote_code = trust_remote_code
         self._seed = seed
         self._auto_fit_context = auto_fit_context
@@ -246,6 +250,8 @@ class BatchedVisionModelKit:
             trust_remote_code=False,
         )
         patch_loaded_gemma4_model(self.model)
+        if self._kv_quantization is not None:
+            self._kv_quantization.validate_model(self.model)
         mx.synchronize()
         mx.clear_cache()
 
@@ -436,6 +442,7 @@ class BatchedVisionModelKit:
             # LM Studio owns the concurrency limit; do not use mlx-vlm's
             # internal batcher default here.
             completion_batch_size=self._max_seq_nums,
+            kv_quantization=self._kv_quantization,
             prefill_step_size=(
                 None
                 if _requires_global_no_chunked_prefill(

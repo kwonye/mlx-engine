@@ -187,13 +187,17 @@ def _assert_token_trace_matches(actual, expected, *, logprob_abs_tol: float) -> 
 
 
 @pytest.mark.parametrize("case", VLM_PARITY_CASES)
-def test_vlm_image_prompt_restore_matches_same_schedule(case: VlmParityCase):
+@pytest.mark.parametrize("kv_bits", [None, 4])
+def test_vlm_image_prompt_restore_matches_same_schedule(
+    case: VlmParityCase, kv_bits: int | None
+):
     """High-level image restores must match a fresh cache with the same schedule."""
     model_path = get_real_model_path(case.model_name)
     image_b64 = _toucan_b64()
     model_kit = load_model(
         model_path=model_path,
         max_kv_size=4096,
+        kv_bits=kv_bits,
         trust_remote_code=True,
     )
     assert isinstance(model_kit, BatchedVisionModelKit)

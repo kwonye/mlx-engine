@@ -10,6 +10,7 @@ from mlx_vlm.models.cache import (
     BatchRotatingKVCache,
     CacheList,
     KVCache,
+    QuantizedKVCache,
     RotatingKVCache,
 )
 
@@ -19,6 +20,7 @@ from mlx_engine.model_kit.batched_vision.batch_generator import (
     GenerationBatch,
     _PrefixCacheSaveState,
 )
+from mlx_engine.model_kit.batched_vision.kv_quantization import VlmKVQuantization
 from mlx_engine.model_kit.batched_vision.prefill_plan import (
     PrefillPlan,
     PrefillSegment,
@@ -213,6 +215,85 @@ def test_batch_generator_uses_vlm_prompt_cache_factory():
     prompt_cache = batcher.make_prompt_cache(model)
 
     assert type(prompt_cache[0]) is KVCache
+
+
+@pytest.mark.parametrize(
+    "start,expected_bits",
+    [
+        (0, [4, 4, 4, 4]),
+        (2, [None, 4, 4, 4]),
+        (3, [None, None, 4, 4]),
+        (4, [None, None, None, 4]),
+        (6, [None, None, None, None]),
+    ],
+)
+def test_vision_kv_quantization_across_prefill_and_decode(start, expected_bits):
+    calls = []
+
+    class HybridModel(nn.Module):
+        def make_cache(self):
+            return [
+                KVCache(),
+                RotatingKVCache(max_size=8, keep=0),
+                VlmArraysCache(1),
+                KVCache(),
+            ]
+
+        def __call__(self, input_ids, *, cache, **kwargs):
+            batch, length = input_ids.shape
+            calls.append(getattr(cache[0], "bits", None))
+            keys = mx.ones((batch, 1, length, 64))
+            for i in (0, 1, 3):
+                cache[i].update_and_fetch(keys, keys)
+            cache[2][0] = mx.zeros((batch, 2))
+            return SimpleNamespace(logits=_logits(batch, length))
+
+    generator = BatchGenerator(
+        model=HybridModel(),
+        stop_criteria=lambda _token: False,
+        completion_batch_size=1,
+        max_tokens=2,
+        prefill_step_size=2,
+        kv_quantization=VlmKVQuantization(4, 32, start),
+    )
+    try:
+        generator.insert(
+            [1, 2, 3],
+            inputs_embeds=mx.zeros((1, 3, 2)),
+            sampler=_argmax_sampler,
+            logits_processors=[],
+            prompt_kwargs={},
+            prefix_cache_chunks=[],
+            image_spans=[],
+            all_tokens=[],
+            next_prefix_cache_chunk_idx=0,
+        )
+        for _ in range(4):
+            _, responses = generator.next()
+        assert calls == expected_bits
+        full, window, recurrent, last = responses[0].prompt_cache
+        assert full.offset == 5
+        if start <= 5:
+            assert isinstance(full, QuantizedKVCache)
+            assert full.group_size == 32
+            assert full.keys[0].dtype == mx.uint32
+        else:
+            assert type(full) is KVCache
+        assert isinstance(window, RotatingKVCache)
+        assert isinstance(recurrent, VlmArraysCache)
+        assert type(last) is KVCache
+    finally:
+        generator.close()
+
+
+def test_vision_kv_quantization_rejects_unsupported_models():
+    quantization = VlmKVQuantization(8, 64, 0)
+    for model in (
+        SimpleNamespace(layers=[object()], supports_kv_quantization=False),
+        SimpleNamespace(make_cache=lambda: [RotatingKVCache(max_size=8)]),
+    ):
+        with pytest.raises(ValueError, match="does not support KV cache quantization"):
+            quantization.validate_model(model)
 
 
 def test_prefill_and_decode_pass_logits_to_keep():

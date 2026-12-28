@@ -15,7 +15,7 @@ from mlx_engine.model_kit.batched_vision.prompt_cache.types import (
     RECORD_KIND_STATE_CHECKPOINT,
     make_record_key,
 )
-from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+from mlx_vlm.models.cache import ArraysCache, KVCache, QuantizedKVCache, RotatingKVCache
 from mlx_vlm.models.qwen4_exp.language import QSAKVCache
 
 
@@ -227,6 +227,31 @@ def test_cache_store_backfills_aligned_kv_chunk_from_non_aligned_snapshot(
     assert rotating_keys.shape[2] == 256
     assert kv_keys[0, 0, -1, 0].item() == 255
     assert rotating_keys[0, 0, -1, 0].item() == 255
+
+
+@pytest.mark.parametrize("dense_prefix", [False, True])
+def test_cache_store_restores_quantized_kv_deltas(cache_store, dense_prefix):
+    ids = list(range(600))
+    chunks = build_prefix_cache_chunks(ids, [])
+    keys = mx.random.normal((1, 2, 520, 64))
+    cache = KVCache()
+    cache.update_and_fetch(keys, -keys)
+    packed = cache.to_quantized(group_size=32, bits=4)
+    _save_chunk(cache_store, chunks[0], chunks, [cache if dense_prefix else packed])
+    _save_chunk(cache_store, chunks[1], chunks, [packed])
+
+    plan = cache_store.plan_longest_prefix_restore(ids, [])
+    restored = cache_store.load_restore_plan(plan).prompt_cache[0]
+    assert type(restored) is QuantizedKVCache
+    assert (restored.offset, restored.group_size, restored.bits) == (512, 32, 4)
+    for actual, expected in zip(restored.state, packed.state):
+        for component, original in zip(actual, expected):
+            assert mx.array_equal(component, original[:, :, :512, :]).item()
+    restored.update_and_fetch(keys[:, :, :1], keys[:, :, :1])
+    assert restored.offset == 513
+    assert set(cache_store.snapshot_stats().record_sizes_by_key) == {
+        make_record_key(chunk.key, RECORD_KIND_KV_DELTA) for chunk in chunks[:2]
+    }
 
 
 def test_cache_store_restores_qwen4_qsa_delta_records(cache_store):

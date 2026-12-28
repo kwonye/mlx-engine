@@ -14,6 +14,7 @@ from functools import reduce
 from typing import Any
 
 import mlx.core as mx
+from mlx.utils import tree_map
 from mlx_engine.model_kit.batched_vision.prompt_cache.types import (
     PromptCacheLayout,
     PromptPrefixChunk,
@@ -22,7 +23,7 @@ from mlx_engine.model_kit.batched_vision.prompt_cache.types import (
     RECORD_KIND_STATE_CHECKPOINT,
     RecordKind,
 )
-from mlx_vlm.models.cache import RotatingKVCache
+from mlx_vlm.models.cache import KVCache, QuantizedKVCache, RotatingKVCache
 from mlx_vlm.models.qwen4_exp.language import _append_indexer_positions
 
 # Token axis of each array stored by a KV-delta record.
@@ -84,7 +85,7 @@ def make_prompt_cache_layout(
 def record_kind_for_prompt_cache(cache: Any) -> RecordKind:
     """Classify one live cache layer into its disk record kind."""
     cache_type = type(cache).__name__
-    if cache_type in _KV_DELTA_TOKEN_AXES:
+    if cache_type in _KV_DELTA_TOKEN_AXES or type(cache) is QuantizedKVCache:
         # The record format stores canonical cache class names, so classify
         # with the same module-independent identifier.
         return RECORD_KIND_KV_DELTA
@@ -107,6 +108,19 @@ def _slice_token_axis(array: mx.array, axis: int, start: int, end: int) -> mx.ar
 
 def _slice_kv_cache(cache: Any, chunk_start: int, chunk_end: int) -> Any:
     state = record_cache_state(cache)
+    if type(cache) is QuantizedKVCache:
+        if chunk_end > cache.offset:
+            raise PromptCacheRecordCoverageError(
+                f"quantized cache covers [0, {cache.offset}), not [{chunk_start}, {chunk_end})"
+            )
+        # Packed keys and values each contain weights, scales and biases.
+        chunk = QuantizedKVCache(group_size=cache.group_size, bits=cache.bits)
+        chunk.state = tree_map(
+            lambda x: mx.contiguous(x[:, :, chunk_start:chunk_end, :]), state
+        )
+        chunk.offset = chunk_end - chunk_start
+        return chunk
+
     token_axes = _KV_DELTA_TOKEN_AXES[type(cache).__name__]
     token_count = state[0].shape[2]
     if chunk_end > token_count or any(
@@ -162,6 +176,21 @@ def _concat_token_axis(arrays: tuple[mx.array, ...], axis: int) -> mx.array:
 
 
 def _concat_kv_delta_caches(caches: list[Any]) -> Any:
+    # A prefix can span the quantization threshold. Pack only the earlier
+    # dense chunks and join the remaining records without a float round-trip.
+    packed = next((c for c in caches if type(c) is QuantizedKVCache), None)
+    if packed is not None:
+        cache = QuantizedKVCache(group_size=packed.group_size, bits=packed.bits)
+        states = [
+            c.to_quantized(group_size=packed.group_size, bits=packed.bits).state
+            if type(c) is KVCache
+            else c.state
+            for c in caches
+        ]
+        cache.state = tree_map(lambda *xs: mx.concatenate(xs, axis=2), *states)
+        cache.offset = sum(c.offset for c in caches)
+        return cache
+
     token_axes = _KV_DELTA_TOKEN_AXES[type(caches[0]).__name__]
     states = [record_cache_state(cache) for cache in caches]
     cache = type(caches[0])()
